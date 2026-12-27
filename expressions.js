@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 ZyoraLabs. Runtime Library Exception applies — see LICENSE.
-import { Scanner, RESERVED_WORDS } from "./scanner.js";
+import { Scanner, RESERVED_WORDS, readRegExp } from "./scanner.js";
 import { StatementParser } from "./parser.js";
-import { readType, readTypeParameters } from "./types.js";
+import { noteTypeSyntax, readType, readTypeParameters } from "./type-syntax.js";
 
 const PRECEDENCE = new Map([
   ["??", 1], ["||", 1], ["&&", 2],
   ["|", 3], ["^", 4], ["&", 5],
   ["===", 6], ["!==", 6],
-  ["<", 7], ["<=", 7], [">", 7], [">=", 7], ["instanceof", 7],
+  ["<", 7], ["<=", 7], [">", 7], [">=", 7], ["instanceof", 7], ["in", 7],
+  ["..", 7.5], ["..=", 7.5],
   ["<<", 8], [">>", 8], [">>>", 8],
   ["+", 9], ["-", 9], ["*", 10], ["/", 10], ["%", 10],
   ["**", 11],
 ]);
 const RIGHT_ASSOCIATIVE = new Set(["**"]);
 const IDENTIFIER = /[A-Za-z_$][\w$]*/y;
-const NUMBER = /0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*n?|0[bB][01](?:_?[01])*n?|0[oO][0-7](?:_?[0-7])*n?|(?:0|[1-9](?:_?\d)*)n|(?:(?:0|[1-9](?:_?\d)*)(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?/y;
-const SYMBOL = />>>=?|<<=?|>>=?|===|!==|==|!=|<=|>=|&&|\|\||\*\*=?|\+\+|--|=>|\?\?|\?\.|[&|^]=?|~|[+\-*/%!=<>]=?|[()[\]{},.;:?`|#@]/y;
+const NUMBER = /0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*n?|0[bB][01](?:_?[01])*n?|0[oO][0-7](?:_?[0-7])*n?|(?:0|[1-9](?:_?\d)*)n|(?:(?:0|[1-9](?:_?\d)*)(?:\.(?!\.)(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?/y;
+const SYMBOL = /\|>|>>>=?|<<=?|>>=?|===|!==|==|!=|<=|>=|&&=?|\|\|=?|\*\*=?|\+\+|--|=>|\?\?=?|\?\.|[&|^]=?|~|[+\-*/%!=<>]=?|[()[\]{},.;:?`|#@]/y;
 
 export function parseExpression(source, filename, start, end) {
   const parser = new ExpressionParser(source, filename, start, end);
@@ -32,6 +33,15 @@ export function patternBindings(pattern, shorthand = false, path = []) {
   if (pattern.type === "Identifier") return [{ id: pattern, shorthand, path }];
   if (pattern.type === "ArrayPattern") return pattern.elements.flatMap((item, index) => patternBindings(item, false, [...path, index]));
   return pattern.properties.flatMap(property => property.type === "RestElement" ? patternBindings(property, false, path) : patternBindings(property.value, property.shorthand, [...path, property.key.name ?? property.key.value]));
+}
+
+// Whether a node waits for a promise itself, rather than in a function inside it.
+export function awaits(node) {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some(awaits);
+  if (node.type === "AwaitExpression" || node.type === "ForOfStatement" && node.await || node.using === "async") return true;
+  if (["ArrowFunctionExpression", "FunctionExpression", "FunctionDeclaration", "MethodDefinition", "PropertyDefinition", "TypeAnnotation"].includes(node.type)) return false;
+  return Object.values(node).some(child => typeof child === "object" && awaits(child));
 }
 
 export function patternExpressions(pattern) {
@@ -92,6 +102,9 @@ export class ExpressionParser {
     } else if (scanner.startsWith("...")) {
       kind = value = "...";
       scanner.pos += 3;
+    } else if (scanner.startsWith("..")) {
+      kind = value = scanner.startsWith("..=") ? "..=" : "..";
+      scanner.pos += kind.length;
     } else if ("()[]{},.:`;".includes(char)) {
       kind = value = char;
       scanner.pos++;
@@ -105,6 +118,7 @@ export class ExpressionParser {
   take() {
     const token = this.peek();
     this.current = null;
+    this.lastEnd = token.end;
     return token;
   }
 
@@ -123,18 +137,18 @@ export class ExpressionParser {
   // the leading `>` closes this list and the remaining `>` tokens stay for outer lists.
   expectClose() {
     const token = this.peek();
-    if (token.kind === ">>" || token.kind === ">>>") {
+    if (/^>[>=]/.test(token.kind)) {
       this.current = null;
-      this.scanner.pos = token.start + 1;
+      this.lastEnd = this.scanner.pos = token.start + 1;
       return { kind: ">", value: ">", start: token.start, end: token.start + 1 };
     }
     return this.expect(">");
   }
 
-  annotation() {
+  annotation(result = false) {
     const colon = this.eat(":");
     if (!colon) return null;
-    const { value, end } = readType(this);
+    const { value, end } = readType(this, { result });
     return { type: "TypeAnnotation", value, start: colon.start, end };
   }
 
@@ -205,7 +219,15 @@ export class ExpressionParser {
       node = { type: array ? "ArrayPattern" : "ObjectPattern", [array ? "elements" : "properties"]: items, start: token.start, end: this.expect(close).end };
     } else this.error("Expected a binding pattern", token.start);
     if (annotation) {
+      const question = this.eat("?");
       const typeAnnotation = this.annotation();
+      if (question) {
+        if (!typeAnnotation) this.error("An optional parameter needs a type: name?: type", question.start);
+        if (this.peek().kind === "=") this.error("A parameter with a default is already optional", question.start);
+        // The mark goes from the output with the type.
+        typeAnnotation.start = question.start;
+        node.optional = true;
+      }
       if (typeAnnotation) node.typeAnnotation = typeAnnotation;
     }
     if (defaults && this.eat("=")) {
@@ -220,6 +242,7 @@ export class ExpressionParser {
     const names = new Set();
     while (this.peek().kind !== ")") {
       const item = this.binding(names, true, true);
+      if (items.at(-1)?.optional && !item.optional && !["AssignmentPattern", "RestElement"].includes(item.type)) this.error("A required parameter cannot follow an optional one", item.start);
       items.push(item);
       if (item.type === "RestElement" && this.peek().kind !== ")") this.error("Rest must be the last parameter", item.start);
       if (!this.eat(",")) break;
@@ -231,7 +254,7 @@ export class ExpressionParser {
     const position = this.scanner.pos;
     const current = this.current;
     try {
-      const annotation = this.annotation();
+      const annotation = this.annotation(true);
       if (annotation && this.peek().kind === "=>") return annotation;
     } catch (error) {
       if (error.name !== "NiralScriptError") throw error;
@@ -242,32 +265,166 @@ export class ExpressionParser {
   }
 
   expression() {
-    const test = this.binary(1);
+    if (this.peek().kind === "identifier" && this.peek().value === "yield") return this.yielded();
+    let test = this.binary(1);
+    // value |> f is f(value).
+    while (this.eat("|>")) {
+      if (test.type === "ArrowFunctionExpression") this.error("Arrow operands require parentheses", test.start);
+      const callee = this.binary(1);
+      if (callee.type === "ArrowFunctionExpression" || this.peek().kind === "=>") this.error("A function after |> needs parentheses", callee.start);
+      test = { type: "CallExpression", pipe: true, callee, arguments: [test], start: test.start, end: callee.end };
+    }
     if (this.eat("=>")) {
       if (test.type !== "Identifier") this.error("A destructured arrow parameter requires parentheses", test.start);
       return this.arrow([test], test.start, false, test.end);
     }
-    if (!this.eat("?")) return test;
+    if (this.peek().kind !== "?") return test;
+    const mark = this.take();
+    // Nothing after it: this is `value?`, which only a whole statement may end with.
+    if (["eof", ";", ",", "}", ")", "]"].includes(this.peek().kind)) { this.scanner.pos = mark.end; this.current = mark; return test; }
     const consequent = this.expression();
     this.expect(":");
     const alternate = this.expression();
     return { type: "ConditionalExpression", test, consequent, alternate, start: test.start, end: alternate.end };
   }
 
+  yielded() {
+    const token = this.take();
+    const next = this.peek();
+    const sameLine = !/[\r\n]/.test(this.scanner.src.slice(token.end, next.start));
+    const delegate = sameLine && !!this.eat("*");
+    if (!delegate && (!sameLine || [")", "]", "}", ",", ":", ";", "eof"].includes(next.kind))) return { type: "YieldExpression", argument: null, start: token.start, end: token.end };
+    const argument = this.expression();
+    return { type: "YieldExpression", ...(delegate ? { delegate: true } : {}), argument, start: token.start, end: argument.end };
+  }
+
+  // `f()?` ending a statement: gives what succeeded, or returns what failed from the function.
+  propagated(argument, inside) {
+    const mark = this.eat("?");
+    if (!mark) return argument;
+    if (argument.type === "ArrowFunctionExpression") this.error("? returns from the function around it, which here needs a body in braces", mark.start);
+    if (argument.type === "ConditionalExpression") this.error("Put parentheses around the choice before ?", mark.start);
+    if (!inside) this.error("? returns from a function, so it needs to be inside one", mark.start);
+    return { type: "PropagateExpression", argument, start: argument.start, end: mark.end };
+  }
+
+  // match (value) { pattern => result, ... }. Anything else named match is a call.
+  match(start) {
+    const saved = [this.scanner.pos, this.current, this.lastEnd];
+    this.take();
+    let subject = null;
+    try { subject = this.expression(); if (!this.eat(")")) subject = null; }
+    catch (error) { if (error.name !== "NiralScriptError") throw error; subject = null; }
+    if (!subject || this.peek().kind !== "{" || /[\r\n]/.test(this.scanner.src.slice(this.lastEnd, this.peek().start))) { [this.scanner.pos, this.current, this.lastEnd] = saved; return null; }
+    this.take();
+    const arms = [];
+    while (this.peek().kind !== "}") {
+      const armStart = this.peek().start;
+      const names = new Set();
+      const patterns = [];
+      do patterns.push(this.matchPattern(names)); while (this.eat("|"));
+      if (patterns.length > 1 && names.size) this.error("Patterns joined by | cannot give names", armStart);
+      const guard = this.peek().value === "if" && this.take() ? this.binary(1) : null;
+      this.expect("=>");
+      let body;
+      const next = this.peek();
+      const block = next.kind === "{";
+      if (block) {
+        const parser = new StatementParser(this.scanner.src, this.scanner.filename);
+        parser.scanner.pos = next.start;
+        parser.arm = true;
+        body = parser.block(0, new Set(names));
+        this.scanner.pos = this.lastEnd = body.end;
+        this.current = null;
+        if (body.body.some(node => node.using)) this.error("using and defer need a function or a block of their own", body.start);
+      } else if (next.kind === "identifier" && next.value === "throw") {
+        this.take();
+        const argument = this.expression();
+        body = { type: "ThrowStatement", argument, start: next.start, end: argument.end };
+      } else body = this.expression();
+      arms.push({ type: "MatchArm", patterns, guard, body, start: armStart, end: body.end });
+      if (!this.eat(",") && !block && this.peek().kind !== "}") this.error("Expected ',' or '}' after a match arm", this.peek().start);
+    }
+    const { end } = this.take();
+    if (!arms.length) this.error("match needs at least one arm", start);
+    return { type: "MatchExpression", subject, arms, start, end };
+  }
+
+  matchPattern(names) {
+    const { start } = this.peek();
+    const name = token => {
+      if (token.kind !== "identifier" || RESERVED_WORDS.has(token.value) || /^\$|^__/.test(token.value)) this.error("Expected a name or _", token.start);
+      if (token.value === "_") return null;
+      if (names.has(token.value)) this.error(`'${token.value}' is named twice in one pattern`, token.start);
+      names.add(token.value);
+      return { type: "Identifier", name: token.value, start: token.start, end: token.end };
+    };
+    const constant = value => ({ type: "MatchPattern", kind: value.type === "RangeExpression" ? "range" : "constant", value, start, end: value.end });
+    const word = this.peek();
+    if (word.kind === "identifier" && !["true", "false", "null", "undefined"].includes(word.value)) {
+      this.take();
+      if (this.peek().kind !== ".") { const id = name(word); return { type: "MatchPattern", kind: "any", names: [id], start, end: word.end }; }
+      let member = { type: "Identifier", name: word.value, start, end: word.end };
+      while (this.eat(".")) {
+        const token = this.expect("identifier");
+        member = { type: "MemberExpression", object: member, property: { type: "Identifier", name: token.value, start: token.start, end: token.end }, computed: false, start, end: token.end };
+      }
+      let given = null;
+      if (this.eat("(")) {
+        given = [];
+        while (this.peek().kind !== ")") { given.push(name(this.take())); if (!this.eat(",")) break; }
+        this.expect(")");
+      }
+      return { type: "MatchPattern", kind: "member", value: member, names: given, start, end: this.lastEnd };
+    }
+    const value = this.binary(7);
+    const plain = node => node.type === "Literal" || node.type === "UnaryExpression" && node.operator === "-" && ["number", "bigint"].includes(typeof node.argument.value);
+    const fixed = value.type === "RangeExpression" ? [value.left, value.right].every(node => plain(node) && typeof (node.argument ?? node).value === "number") : plain(value) || value.type === "Identifier" && value.name === "undefined";
+    if (!fixed) this.error("A pattern is a fixed value, an enum member, a name or _", start);
+    return constant(value);
+  }
+
+  // `i++` where its value is used. It writes, so it carries the assignment it
+  // performs and every check on assignments applies to it.
+  update(argument, operator, prefix, start, end) {
+    argument = this.asserted(argument);
+    while (argument.type === "ParenthesizedExpression") argument = this.asserted(argument.expression);
+    if (!["Identifier", "MemberExpression"].includes(argument.type)) this.error("Invalid assignment target", start);
+    this.assignmentTarget(argument);
+    const statement = { type: "AssignmentStatement", left: argument, operator: operator.kind === "++" ? "+=" : "-=", update: true, right: { type: "Literal", value: 1, start: operator.start, end: operator.end }, start, end };
+    return { type: "UpdateExpression", operator: operator.kind, prefix, statement, start, end };
+  }
+
+  // `value as T` and `value satisfies T` take everything to their left that binds
+  // tighter than a comparison: n * 100 as Cents is (n * 100) as Cents.
+  cast(expression) {
+    const keyword = this.take();
+    const typeStart = this.peek().start;
+    if (keyword.value === "as" && this.peek().value === "const") {
+      noteTypeSyntax();
+      return { type: "CastExpression", operator: "const", expression, start: expression.start, end: this.take().end };
+    }
+    const { value, end } = readType(this);
+    const castType = { type: "TypeAnnotation", value, start: typeStart, end };
+    return { type: "CastExpression", operator: keyword.value, expression, castType, start: expression.start, end: this.lastEnd };
+  }
+
   binary(minimum) {
     let left = this.unary();
-    while ((PRECEDENCE.get(this.peek().kind === "identifier" ? this.peek().value : this.peek().kind) ?? 0) >= minimum) {
+    while (true) {
+      if (minimum <= 7 && this.peek().kind === "identifier" && ["as", "satisfies"].includes(this.peek().value)) { left = this.cast(left); continue; }
+      if ((PRECEDENCE.get(this.peek().kind === "identifier" ? this.peek().value : this.peek().kind) ?? 0) < minimum) return left;
       const token = this.take();
       const operator = token.kind === "identifier" ? token.value : token.kind;
-      const right = this.binary(PRECEDENCE.get(operator) + (RIGHT_ASSOCIATIVE.has(operator) ? 0 : 1));
+      const range = operator.startsWith("..");
+      const right = this.binary(range ? 8 : PRECEDENCE.get(operator) + (RIGHT_ASSOCIATIVE.has(operator) ? 0 : 1));
       if (left.type === "ArrowFunctionExpression" || right.type === "ArrowFunctionExpression") this.error("Arrow operands require parentheses", left.start);
       for (const operand of [left, right]) if (operand.type === "LogicalExpression" && (operator === "??" ? ["&&", "||"].includes(operand.operator) : ["&&", "||"].includes(operator) && operand.operator === "??")) this.error("Mixing ?? with && or || requires parentheses", operand.start);
-      left = {
+      left = range ? { type: "RangeExpression", inclusive: operator === "..=", left, right, start: left.start, end: right.end } : {
         type: ["&&", "||", "??"].includes(operator) ? "LogicalExpression" : "BinaryExpression",
         operator, left, right, start: left.start, end: right.end,
       };
     }
-    return left;
   }
 
   unary() {
@@ -289,7 +446,17 @@ export class ExpressionParser {
       if (argument.type === "ArrowFunctionExpression") this.error("Arrow operands require parentheses", token.start);
       return { type: "UnaryExpression", operator: token.kind, argument, start: token.start, end: argument.end };
     }
-    return this.postfix(this.primary());
+    if (["++", "--"].includes(this.peek().kind)) {
+      const operator = this.take();
+      const argument = this.unary();
+      return this.update(argument, operator, true, operator.start, argument.end);
+    }
+    const operand = this.postfix(this.primary());
+    if (["++", "--"].includes(this.peek().kind) && !/[\r\n]/.test(this.scanner.src.slice(operand.end, this.peek().start))) {
+      const operator = this.take();
+      return this.update(operand, operator, false, operand.start, operator.end);
+    }
+    return operand;
   }
 
   postfix(expression, construct = false) {
@@ -326,12 +493,15 @@ export class ExpressionParser {
         const args = this.list(")", true);
         expression = { type: construct ? "NewExpression" : "CallExpression", ...(optional ? { optional: true } : {}), callee: expression, arguments: args.items, start: expression.start, end: args.end };
         if (construct) return expression;
-      } else if (!construct && !optional && this.peek().kind === "identifier" && (this.peek().value === "as" || this.peek().value === "satisfies")) {
-        const keyword = this.take();
-        const typeStart = this.peek().start;
-        const { value, end } = readType(this);
-        const castType = { type: "TypeAnnotation", value, start: typeStart, end };
-        expression = { type: "CastExpression", operator: keyword.value, expression, castType, start: expression.start, end };
+      } else if (!construct && !optional && this.peek().kind === "`") {
+        // tag`a${b}` calls the tag with the fixed text, then each value.
+        const opening = this.take();
+        const { quasis, expressions, end } = this.template(opening.start);
+        const text = { type: "ArrayExpression", elements: quasis.map(quasi => ({ type: "Literal", value: quasi.value.cooked, start: quasi.start, end: quasi.end })), start: opening.start, end };
+        expression = { type: "CallExpression", callee: expression, arguments: [text, ...expressions], template: { quasis }, start: expression.start, end };
+      } else if (!construct && !optional && this.peek().kind === "!" && !/[\r\n]/.test(this.scanner.src.slice(expression.end, this.peek().start))) {
+        noteTypeSyntax();
+        expression = { type: "CastExpression", operator: "!", expression, start: expression.start, end: this.take().end };
       } else return construct ? { type: "NewExpression", callee: expression, arguments: [], start: expression.start, end: expression.end } : expression;
     }
   }
@@ -372,6 +542,14 @@ export class ExpressionParser {
         return { ...node, type: "ClassExpression" };
       }
       if (value === "function") return this.functionExpression(start, false);
+      if (value === "match" && this.peek().kind === "(") { const found = this.match(start); if (found) return found; }
+      if (value === "import") {
+        if (!this.eat("(")) this.error("Import declarations are only valid at top level; use import(\"...\") for a dynamic import", start);
+        const argument = this.expression();
+        this.eat(",");
+        return { type: "ImportExpression", argument, start, end: this.expect(")").end };
+      }
+      if (value === "delete") this.error("delete is a statement; write it on a line of its own", start);
       if (value === "async") {
         try {
         const next = this.peek();
@@ -444,6 +622,12 @@ export class ExpressionParser {
     }
     if (token.kind === "{") return this.object(start);
     if (token.kind === "`") return this.template(start);
+    if (token.kind === "/" || token.kind === "/=") {
+      this.scanner.pos = start;
+      const literal = readRegExp(this.scanner);
+      if (this.scanner.pos > this.end) this.error("Regular expression is never closed", start);
+      return { type: "RegExpLiteral", ...literal, start, end: this.scanner.pos };
+    }
     this.error(`Expected an expression, found '${value ?? token.kind}'`, start);
   }
 
@@ -495,7 +679,7 @@ export class ExpressionParser {
     }
     if (node.type === "ArrayExpression") return { ...node, type: "ArrayPattern", elements: node.elements.map(item => this.pattern(item, names)) };
     if (node.type === "ObjectExpression") return { ...node, type: "ObjectPattern", properties: node.properties.map(property => {
-      if (property.type !== "Property") this.error("Rest bindings are not supported", property.start);
+      if (property.type !== "Property" || property.computed || property.kind) this.error("Expected a plain binding property", property.start);
       return { ...property, value: this.pattern(property.value, names) };
     }) };
     this.error("Expected an identifier or object/array binding pattern", node.start);
@@ -524,7 +708,16 @@ export class ExpressionParser {
     }
   }
 
+  // `item.count! += 1`: the mark is about the type, the target is what it marks.
+  asserted(node) {
+    const { end } = node;
+    while (node.type === "CastExpression" && node.operator === "!") node = node.expression;
+    // Emitters that copy source text leave out what lies between.
+    return end === node.end ? node : { ...node, mark: { start: node.end, end } };
+  }
+
   assignmentTarget(node) {
+    node = this.asserted(node);
     if (node.type === "Identifier") {
       if (RESERVED_WORDS.has(node.name)) this.error("Expected an assignable target", node.start);
       return node;
@@ -545,7 +738,7 @@ export class ExpressionParser {
     if (node.type === "ObjectExpression") {
       return { ...node, type: "ObjectPattern", properties: node.properties.map(property => {
         if (property.type !== "Property") this.error("Rest targets are not supported in object patterns", property.start);
-        if (property.computed) this.error("Computed keys are not supported in destructuring targets", property.start);
+        if (property.computed || property.kind) this.error("Destructuring targets take plain keys", property.start);
         return { ...property, value: this.assignmentTarget(property.value) };
       }) };
     }
@@ -577,8 +770,12 @@ export class ExpressionParser {
         if (!this.eat(",")) break;
         continue;
       }
+      if (this.objectMember(properties)) {
+        if (!this.eat(",")) break;
+        continue;
+      }
       const token = this.take();
-      if (!["identifier", "string", "number"].includes(token.kind)) this.error("Expected a plain object key", token.start);
+      if (!["identifier", "string", "number"].includes(token.kind)) this.error("Expected an object key", token.start);
       const key = token.kind === "identifier"
         ? { type: "Identifier", name: token.value, start: token.start, end: token.end }
         : { type: "Literal", value: token.value, start: token.start, end: token.end };
@@ -595,6 +792,54 @@ export class ExpressionParser {
       if (!this.eat(",")) break;
     }
     return { type: "ObjectExpression", properties, start, end: this.expect("}").end };
+  }
+
+  // Parses `[key]: value`, `name() {}`, `get name() {}` and the like. Returns false,
+  // having read nothing, for the plain `key: value` and `key` forms.
+  objectMember(properties) {
+    const start = this.peek().start;
+    const saved = [this.scanner.pos, this.current];
+    const isKey = token => ["identifier", "string", "number", "["].includes(token.kind);
+    let kind = "method";
+    let async = false;
+    let token = this.take();
+    if (token.kind === "identifier" && ["get", "set", "async"].includes(token.value) && (isKey(this.peek()) || token.value === "async" && this.peek().kind === "*")) {
+      if (token.value === "async") {
+        async = true;
+        if (/[\r\n]/.test(this.scanner.src.slice(token.end, this.peek().start))) this.error("Async method headers require the same line", start);
+      } else kind = token.value;
+      token = this.take();
+    }
+    const generator = kind === "method" && token.kind === "*";
+    if (generator) token = this.take();
+    if (!isKey(token)) this.error("Expected an object key", token.start);
+    let key = token.kind === "identifier" ? { type: "Identifier", name: token.value, start: token.start, end: token.end } : { type: "Literal", value: token.value, start: token.start, end: token.end };
+    let computed;
+    if (token.kind === "[") {
+      computed = this.expression();
+      key = { type: "ComputedKey", start: token.start, end: this.expect("]").end };
+    }
+    const entry = { type: "Property", key, ...(computed ? { computed } : {}), shorthand: false, start };
+    if (["(", "<"].includes(this.peek().kind)) {
+      const parser = new StatementParser(this.scanner.src, this.scanner.filename);
+      parser.scanner.pos = this.peek().start;
+      const value = { ...parser.functionRest(this.peek().start, 0, null, async, "FunctionExpression", generator), method: true };
+      if (value.end > this.end) this.error("Method exceeds its object", start);
+      if (kind === "get" && value.params.length || kind === "set" && (value.params.length !== 1 || value.params[0].type === "RestElement")) this.error("Invalid accessor parameters", key.start);
+      this.scanner.pos = value.end;
+      this.current = null;
+      properties.push({ ...entry, kind, value, end: value.end });
+      return true;
+    }
+    if (kind !== "method" || async || generator) this.error("Expected method parameters", this.peek().start);
+    if (computed && this.eat(":")) {
+      const value = this.expression();
+      properties.push({ ...entry, value, end: value.end });
+      return true;
+    }
+    if (computed) this.error("Expected ':' or a method after a computed key", this.peek().start);
+    [this.scanner.pos, this.current] = saved;
+    return false;
   }
 
   template(start) {

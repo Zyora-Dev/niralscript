@@ -115,19 +115,24 @@ can still destabilize a browser. Chromium is the currently verified browser.
   syntax-only; identifier references are resolved by the separate analyzer.
   Strings support ordinary JavaScript escapes, hexadecimal and Unicode escapes;
   legacy numeric escapes are rejected.
-- Arrays without holes; plain objects with identifier/string/number keys,
-  explicit values or identifier shorthand. Array/object spreads and trailing
-  commas are accepted, as is call-argument spread.
+- Arrays without holes; objects with identifier, string, number or computed `[key]`
+  keys, explicit values, identifier shorthand, methods (plain, `async`, generator)
+  and `get`/`set` accessors, inside which `this` is the object. Array/object spreads
+  and trailing commas are accepted, as is call-argument spread.
+- Regular expression literals, checked when compiled: `/^\S+@\S+$/i`.
+- `count++`, `--count` and the like where their value is used. Other assignments are
+  statements only.
+- `key in object`, tagged templates, `yield` inside generators, and `import("./file.js")`.
 - Concise and braced arrows with lexical parameters: `value => value * 2` or
   `(left, right) => { return left + right }`. Unary/binary arrow operands and
   immediately invoked block arrows require parentheses.
-- Member/index access, positional calls, `new Constructor(args)`, parentheses, and untagged template
+- Member/index access, positional calls, `new Constructor(args)`, parentheses, and template
   strings with recursively parsed interpolations.
 - Optional member/index/call access uses `?.name`, `?.[key]` and `?.(args)`.
   Native short-circuiting skips keys/arguments and preserves method receivers;
   parentheses end a continuous chain. Optional chains cannot be assignment targets.
 - Precedence, tightest first: member/index/call, unary `! ~ + - await typeof`,
-  exponent `**`, `* / %`, `+ -`, shifts `<< >> >>>`, `< <= > >= instanceof`,
+  exponent `**`, `* / %`, `+ -`, shifts `<< >> >>>`, `< <= > >= instanceof in`,
   `=== !==`, bitwise `&`, `^`, `|`, `&&`, `||`/`??`, then conditional `?:`.
   Binary operators associate left except `**`, which associates right alongside
   unary operators and conditional alternatives. A `>>`/`>>>` token is split when
@@ -135,8 +140,8 @@ can still destabilize a browser. Chromium is the currently verified browser.
   parentheses. `typeof` does not bypass name resolution: undeclared names remain
   errors.
 - Unsupported syntax fails with source-spanned NRS071 (mapped to NIRAL071 in
-  components). Loose equality (`== !=`), regex literals and legacy leading-zero
-  numbers are not accepted.
+  components). Loose equality (`== !=`) and legacy leading-zero numbers are
+  not accepted.
 
 ### Compiler-Generated Runtime Contracts
 
@@ -173,7 +178,10 @@ const accepted = readOrder({ quantity: 2 })
   included in messages; field names appear in paths. One failure is reported,
   not an aggregate. Unions try branches in declaration order and retain the longest
   reported path when none passes.
-- Unknown, void, classes, function signatures, promises, recursive types and
+- Tuples, read-only lists, template literal types and records with an index signature
+  (`Record<string, number>`) are checked too, as are types built with `Partial`, `Pick`
+  and the like. With an index signature, every key not listed is checked against it.
+- Unknown, void, classes, maps, sets, function signatures, promises, recursive types and
   unresolved generic parameters cannot be runtime schemas. Unsupported contract
   types fail at compile time with NRS080 (NIRAL080 in components).
 - Generated schemas are limited to 64 nesting levels and 1024 type nodes;
@@ -237,12 +245,14 @@ function safe(term: tainted<string>): string {
   export function run(q: string) { return sql.query(sanitize(q)) }  // laundered — compiles
   ```
 - Propagation is conservative (taint-on-contact): a value is tainted whenever it is
-  derived from any tainted operand. Taint flows through assignment and reassignment,
-  aliasing, member access, array/object construction and spread, string `+` and
-  coercion, template literals, logical/conditional expressions, unary/update
-  operators, and the arguments and receiver of any non-laundering call. Only
-  literals, pure constants and laundered results are trusted, so there is no silent
-  bypass through an unmodeled expression shape.
+  derived from any tainted operand. Taint flows through every assignment operator,
+  destructuring, loops, aliasing, member access and writes, array/object construction
+  and spread, computed keys, string `+` and coercion, template literals, casts,
+  logical/conditional expressions, unary/update operators, thrown errors, and the
+  arguments and receiver of any non-laundering call. It follows values into the
+  parameters of the functions and callbacks they are passed to, across modules, and
+  out through what those return. Values stored inside a container of unknown shape,
+  or handed to imported JavaScript that keeps them, are not followed.
 - The taint is cleared only by an explicit launder: `contract<T>(value)` (which
   also validates the shape), `sanitize(value)`, `trust(value)`, or `escape(value)`
   (HTML-escaping, for the XSS sinks). The escape hatch is a named call, so a
@@ -251,8 +261,8 @@ function safe(term: tainted<string>): string {
   as the ambient `sql`) and the raw-HTML emitters `html(...)`, `raw(...)`,
   `unsafeHTML(...)` and `renderHTML(...)` — the functions that write unescaped HTML
   and are therefore the cross-site-scripting (XSS) injection points. A local binding
-  that shadows one of these names is not treated as the sink, so honest code is never
-  falsely flagged. Shell and `eval` sinks follow the same mechanism and are next.
+  that shadows one of these names is not treated as the sink; `const h = html` is still
+  the sink. As a template tag, as in html`...`, every value in it is checked. Shell and `eval` sinks follow the same mechanism and are next.
 - `NRS090` reports at the exact argument that carried the taint. Laundering with a
   contract gives you validation and de-tainting in one boundary; `sanitize`/`trust`
   are for cases where you have already proven the value safe by other means.
@@ -296,7 +306,7 @@ const isBox: boolean = counter instanceof Box
   completing derived path before `this` or a super-member access. Conditional
   branches and early returns are tracked; throws terminate a path. Constructors
   may return `this` or nothing, not replacement objects. `super()` inside loops,
-  try/catch/finally, parameter defaults or nested functions is not supported.
+  `switch`, try/catch/finally, parameter defaults or nested functions is not supported.
   Static blocks cannot return or await. Private names remain lexically restricted.
 - Types check known constructor/method arguments, fields, accessor writes and
   return values, including generic inheritance and nested instance types.
@@ -317,15 +327,24 @@ const isBox: boolean = counter instanceof Box
   `accessor` keyword and `addInitializer`. A decorated class is typed as its
   undecorated form, so a replacing decorator is not type-checked, and the class
   cannot be referenced from its own static initializers.
-- Arbitrary computed names, complex base expressions, abstract
-  classes, `implements`, and TypeScript visibility/readonly/parameter-property
-  modifiers are not supported. Use `#name` for native private members. This is
-  not full JS/TS class parity. `new.target` is available inside any function and
+- Methods may be generators, and a member may be keyed by a well-known symbol:
+  `*[Symbol.iterator]() { ... }`, `[Symbol.dispose]() { ... }`. Other computed names and complex base expressions
+  are not supported.
+- `abstract class` cannot be constructed; its `abstract` members have no body and must be
+  provided by the classes that extend it. `implements A, B` checks a class against
+  interfaces. `override` is an error when the base has no such member. `readonly` fields
+  are set in the constructor only. Fields may be optional (`name?: string`) or promised
+  to be set elsewhere (`name!: string`), and methods and constructors may be overloaded.
+  All of this is checked and then erased. There is no `public`, `private` or `protected`:
+  use `#name`, which JavaScript itself keeps private. `new.target` is available inside any function and
   reads as the constructor under `new`, otherwise `undefined`.
 
 ### Implemented Statements and Scopes
 
-- `let`/`const` require one binding and initializer per declaration. Bindings may
+- `let`/`const` declare one or more bindings: `const a = 1, b = a + 1`. A `let` name may
+  omit its value. With a type that rules out `undefined`, reading it before every path
+  has assigned it is rejected with NRS074; without a type it takes the types assigned
+  to it. Bindings may
   be identifiers or nested static object/array patterns, including renamed object
   properties, nested defaults, array holes and final identifier rest bindings.
   Initializers and defaults evaluate left-to-right; computed pattern keys remain
@@ -336,31 +355,49 @@ const isBox: boolean = counter instanceof Box
   Nested functions, recursion and block shadowing are supported; parameters are
   mutable. Default parameters and a final identifier rest parameter are supported.
   Duplicate parameters and same-scope declarations are rejected.
-- `if (expression) { ... }`, optional braced `else` or `else if`, ordinary blocks,
+- `if (expression) { ... }`, optional `else` or `else if`, ordinary blocks,
   call/construction statements, and function-only `return` with an optional expression.
 - `for (const item of items) { ... }` and `let` variants accept the same patterns.
-  Loop bindings are local to each iteration; the body must be braced.
+  Loop bindings are local to each iteration. The body of a loop, `if` or `else` is a
+  braced block or one statement that is not a declaration.
   Conventional `for (let index = 0; index < limit; index++) { ... }`,
   `while (condition) { ... }` and `do { ... } while (condition)` support `break`
   and `continue`, preserving finally completion and per-iteration let closure
-  capture. The `do...while` body is braced and always runs at least once before the
+  capture. The `do...while` body always runs at least once before the
   test; a trailing semicolon after the `while (...)` clause is optional. For headers
-  allow omitted parts, one initialized declaration or a simple statement; comma
-  lists are not supported. A `label:` prefix may precede any loop, and `break label`
+  allow omitted parts, and comma lists of declarations or simple statements:
+  `for (let i = 0, j = n; i < j; i++, j--)`. A `label:` prefix may precede any loop, and `break label`
   or `continue label` target that loop; labels are function-scoped, must be unique,
-  and may only prefix loops. Async iteration remains unsupported.
+  and may only prefix loops. `for await (const item of source)` works inside async
+  functions.
+- `function* name() { ... }` makes a generator, and `async function*` an async one.
+  Annotate them with what they yield: `Iterable<T>`, `Generator<T>`, `AsyncIterable<T>`.
+- `using item = open()` disposes `item` through `[Symbol.dispose]()` when its block
+  ends, however it ends; `await using` waits for `[Symbol.asyncDispose]()`. They compile
+  to try/finally, so no engine support is needed. They belong in a function or block.
+- `delete item.name` removes a property and counts as a write to the object. A typed
+  property must be optional.
+- `switch (value) { case test: ... default: ... }` compares with `===` and falls
+  through as in JavaScript: a case runs on into the next unless it ends in `break`,
+  `return`, `throw` or `continue`. Case bodies need no braces. Each case is its own
+  scope, so two cases may declare the same name and neither sees the other's
+  bindings; JavaScript shares one scope, where reading a binding from a skipped case
+  throws. Two cases with the same constant value are rejected with NRS072.
+- `enum Name { A, B = 5, C = "c", D = -1 }` is a top-level declaration of string or
+  number literals. A member without a value is one more than the last number, from 0.
+  It emits a frozen object, and assigning to a member is rejected with NRS074.
 - `for (const key in record) { ... }` walks own enumerable keys. The binding must
   be a plain identifier and is always typed `string`, so destructured ids and
   explicit annotations are rejected with NRS072. `break`/`continue` behave as in
   the other loops.
-- Assignment statements accept identifier/member targets and `= += -= *= /= %=`.
+- Assignment statements accept identifier/member targets and `= += -= *= /= %= &&= ||= ??=`.
   Prefix/postfix `++` and `--` work as statements or for-header statements,
   including reactive state writes. Destructuring assignments to existing bindings
   are supported with array, object, renamed, nested and rest targets, including
   member targets; object patterns must be parenthesised — `({ x } = point)` — just
   as in JavaScript. Each leaf is checked against its projected type, and reactive
-  `state` cannot be a direct destructuring target. Assignment/update expressions
-  used as values remain unsupported.
+  `state` cannot be a direct destructuring target. Assignments
+  used as values remain unsupported; `count++` is allowed.
 - `function` expressions are supported, named or anonymous, with `async`, type
   parameters, parameter and return annotations. A name is scoped to the expression
   itself so it can recurse, and it never leaks to the surrounding scope. `this` is
@@ -404,9 +441,9 @@ const isBox: boolean = counter instanceof Box
 Niral approves `map`, `filter`, `find`, `findIndex`, `some`, `every`, `forEach`
 and `reduce` on statically established arrays. Their callbacks participate in
 derived-effect, dependency-cycle, initialization and readonly checks, including
-block bodies. A helper may invoke a callback parameter only when all tracked
-sources resolve to one statically known function. Different callback identities
-merged at one invoked parameter are rejected conservatively.
+block bodies. A function may call whatever is passed to it. A derived value may use such a function
+only when every callback passed to it anywhere is statically known, and each of them is
+then held to the rules for derived values.
 
 Destructured bindings, iteration elements, callback parameters, callback returns,
 reducer accumulators and spreads preserve tracked readonly origins. Spreads are
@@ -555,6 +592,87 @@ binding to notify dependents. Template
 handlers remain ordinary Niral/JavaScript, outside this script analyzer. Parsing
 does not guarantee arbitrary expressions work on other targets.
 
+## Beyond JavaScript
+
+These have no equivalent in JavaScript or TypeScript. All compile to plain JavaScript.
+
+### Enums that carry data
+
+```text
+enum Shape { Circle(radius: number), Box(width: number, height: number), Empty }
+enum Result<T, E> { Ok(value: T), Err(error: E) }
+
+const shape: Shape = Shape.Circle(2)
+```
+
+A member with fields is a function that makes a frozen object, here
+`{ kind: "Circle", radius: 2 }`; one without is such an object. So values survive JSON,
+`contract<Shape>(data)` checks them, and `shape.kind === "Circle"` narrows them.
+`Shape.Circle` is also a type. Fields without a type are `unknown`. Members of such an enum take no `= value`,
+and a field cannot be called `kind`. `Result` is not built in; declare it once and import it.
+
+### match
+
+```text
+function area(shape: Shape): number {
+  return match (shape) {
+    Shape.Circle(r) => 3.14 * r * r,
+    Shape.Box(w, h) if w === h => w * w,
+    Shape.Box(w, h) => w * h,
+    Shape.Empty => 0,
+  }
+}
+const size = match (count) { 0 => "none", 1 | 2 => "few", 3..10 => "some", _ => "many" }
+```
+
+The first arm that fits gives the result. A pattern is a fixed value, a range of numbers,
+an enum member, a name that takes any value, or `_`. `|` joins patterns that give no names,
+and `if` adds a condition. `_` also skips a field. An arm is an expression, a `throw`, or a
+block, which gives nothing.
+
+Every value the type allows must have an arm, and an arm with a condition does not count.
+Otherwise it is NRS080, which names what is missing. Without a type to go by this is only
+asked under strict checking, unless the patterns all belong to one enum. A value that breaks
+its type and fits no arm throws a TypeError. `return`, `break` and `yield` cannot leave a
+match from an arm, but `await` works. `match` remains an ordinary name elsewhere.
+
+### value?
+
+```text
+function total(a: string, b: string): Result<number, string> {
+  const x = parse(a)?
+  const y = parse(b)?
+  return Result.Ok(x + y)
+}
+```
+
+`value?` ends a declaration, assignment, `return` or expression statement inside a function.
+If the value is `null`, `undefined`, an `Err` or a `None`, the function returns it as it is.
+Otherwise it gives the value, or the first field of an `Ok` or `Some`. It goes by those
+names, whatever enum they belong to. Strict checking wants a value that can fail and a
+function that may return the failure. Write `(await load())?` or `await load()?`; both wait first.
+
+### Distinct types
+
+```text
+type UserId = distinct string
+const id = "u1" as UserId
+```
+
+A `UserId` can be used as a string, but a string, or another distinct type, is not a
+`UserId`. Make one with `as`, or with `contract<UserId>(value)`, which checks the string.
+Nothing remains of it at runtime.
+
+### |>, ranges and defer
+
+- `value |> f |> g` is `g(f(value))`. It binds more loosely than any other operator but `?:`.
+  An arrow function after it needs parentheses, and its parameter takes the type of the value.
+- `0..n` is a list of the numbers from 0 up to but not including n, and `0..=n` includes it.
+  `for (const i of 0..n)` counts without making the list.
+- `defer statement` or `defer { ... }` runs when the block around it ends, however it ends,
+  the last one first. It may wait with `await`. It belongs in a function or block.
+- A line that starts with `.name`, `?.` or `|>` continues the one before it.
+
 ## Proposed Core
 
 Start with these constructs, without introducing a new markup syntax:
@@ -678,14 +796,34 @@ export { twice, initial as start } from "./math.nrs"
 
 Re-exports participate in the dependency graph like imports and chain through
 intermediate modules (`a.nrs` re-exports from `b.nrs` which re-exports from
-`c.nrs`). Re-exporting a name the target module does not export, or omitting the
-`from` clause, is rejected with NRS078/NIRAL078.
+`c.nrs`). Re-exporting a name the target module does not export is rejected with
+NRS078/NIRAL078. Without `from`, `export { twice, initial as start }` exports names of the
+module itself, and `export type { Name }` exports only types.
 
-Library top levels permit imports, re-exports, constants, functions and type aliases. Local names stay
+Library top levels permit imports, re-exports, constants, functions, classes, enums and type aliases. A plain import of an enum brings both its value and its type. Local names stay
 private unless the declaration is exported; aliases do not expose other module
 bindings. Imports are readonly bindings (constant objects are not deeply frozen).
-Default/namespace imports, bare side-effect imports, cyclic graphs and
-exported mutable/reactive declarations are rejected with NRS078/NIRAL078.
+Cyclic graphs and exported mutable/reactive declarations are rejected with
+NRS078/NIRAL078.
+
+`export default` gives a module one unnamed export, imported as `import name from`.
+`import * as name` collects every named export, types included (`name.Type`), and
+`export *` passes them all on; a module's own names win.
+
+Imports of anything but `.nrs` stay imports in the output:
+
+```text
+import { format } from "date-fns"
+import { clamp } from "./math.js"
+```
+
+Relative paths need their extension. These values are typed `any`, and calling them in
+`derive` is rejected because they are not provably pure. Their types cannot be imported.
+`nrs compile` rewrites relative paths to suit where the output goes. Vite and Next.js
+bundle npm packages as usual. Niral components can import `.js`, `.mjs`, `.ts` and
+`.niral` files, but not npm packages, which a browser cannot load without a bundler.
+`linkNiralScript` and the check/compile options take `resolveExternal(specifier,
+importer, location)` to check or rewrite these paths.
 
 Dependencies initialize before their importer and are deduplicated within that
 component graph. All library initialization runs per component execution, including
@@ -718,9 +856,24 @@ async function read(value: number): Promise<number> { return await value }
 derive label: string = record?.name ?? "Missing"
 ```
 
-Supported types are `number`, `string`, `boolean`, `null`, `undefined`, `void`,
-`unknown`, postfix arrays, unions, parenthesized types, structural records with
-comma-separated identifier fields (optionally `?`) and `Promise<T>`. Annotations
+The type language is that of TypeScript, for the most part:
+
+| | |
+| --- | --- |
+| Basic | `number`, `string`, `boolean`, `bigint`, `symbol`, `null`, `undefined`, `void`, `unknown`, `any`, `never`, `object`, literals |
+| Lists | `T[]`, `Array<T>`, `readonly T[]`, tuples such as `[string, number?, ...boolean[]]` |
+| Objects | `{ a: number, b?: string, readonly c: boolean, [key: string]: unknown }`, methods, call and construct signatures |
+| Combining | unions, intersections (`A & B`), `keyof T`, `typeof value`, `T["name"]` |
+| Computing | mapped types, `T extends U ? X : Y` with `infer`, template literal types |
+| Built in | `Partial`, `Required`, `Readonly`, `Pick`, `Omit`, `Record`, `Exclude`, `Extract`, `NonNullable`, `ReturnType`, `Parameters`, `ConstructorParameters`, `InstanceType`, `Awaited`, `Uppercase`, `Lowercase`, `Capitalize`, `Uncapitalize`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `Date`, `RegExp`, `Error`, iterables |
+| Functions | optional (`x?: T`) and rest parameters, overloads, generics with constraints and defaults, `value is T`, `asserts value is T` |
+| Values | `as T`, `as const`, `satisfies T`, `value!` |
+
+Under strict checking the members of strings, numbers, lists, maps, sets and the like are
+known, so `text.nope()` is an error. So are `text * 2`, `1 < a < 5`, comparing two things
+that can never be equal, calling what is not a function, writing to something `readonly`,
+and a property in an object literal that its type does not have. `private` and `namespace`
+have no equivalent, and types cannot be imported from npm packages. Annotations
 can appear on inputs/state/derive, ordinary declarations (including patterns),
 named/arrow parameters and returns. Typed arrow parameters require parentheses.
 Async return annotations require `Promise<T>`. Annotations are erased by both
@@ -734,11 +887,12 @@ Missing returns are checked conservatively across branches and try/finally.
 
 Statically named `push`, `unshift`, `splice` and `fill` calls on known typed
 array receivers check every inserted value against the element contract.
-`splice` and `fill` also check numeric positions and required arguments; optional
+Strict checking does the same for lists without an annotation, going by what they start
+with; a list that starts as `[]` takes anything. `splice` and `fill` also check numeric positions and required arguments; optional
 positions accept `undefined`, and `fill` accepts at most three arguments. Simple
 aliases, record fields, annotated parameters/returns and literal bracket method
 names retain these checks. Array unions must satisfy every array member's
-contract. Unannotated arrays remain dynamic even beside other typed declarations.
+contract. Without strict checking, unannotated arrays remain dynamic.
 
 String, number and boolean literal types, reusable `type` aliases and explicit
 `import type { Name } from "./types.nrs"` are supported. Aliases are module-scoped,
@@ -783,10 +937,15 @@ supported collection methods supply contextual callback parameter/result types.
 Nested binding defaults and object/array rest project their types. Literal array
 spreads are checked positionally; dynamic spreads into typed functions require a
 rest parameter after all fixed arguments. Generic inference covers basic nested
-arrays, records, promises and callbacks, not all union or recursive cases.
+arrays, tuples, records, promises and callbacks. Plain arguments are read before callbacks,
+so they settle the types of callback parameters.
 
 Branches narrow `typeof`, equality, null and discriminated unions, including
-early-return guards. Calls/writes invalidate relevant facts; loops conservatively
+early-return guards. Equality accepts enum members as well as literals, and an enum
+member is a type (`Color.Red`), so it can tag a union. `switch` narrows the same way:
+each case sees its own value, `default` and the code after see what is left. A switch
+whose cases cover every value of a finite type needs no `default` to satisfy a return
+type; otherwise the error names the values it leaves out. Calls/writes invalidate relevant facts; loops conservatively
 discard facts across backedges. Assignment contracts use the declared type, not
 only the current narrowed read type.
 
@@ -797,7 +956,8 @@ to require narrowing unknown and nullable values before typed use/property acces
 This is not runtime validation or a sound replacement for TypeScript. Approved host
 globals are treated as opaque-but-known, so property access, calls and `new` on
 them are permitted (and keep flowing as opaque) even under strict typing; unannotated
-server results and complex methods remain unknown; input annotations
+server results remain unknown. What `Math`, `Object.keys`, `Number`, `Promise.all` and
+similar everyday functions return is known. Input annotations
 do not validate supplied values. Function variance,
 generic inference and general collection-method checks remain bounded.
 Dynamic method selection and
