@@ -1,6 +1,6 @@
 {
   "name": "niralscript",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "NiralScript — the zero-dependency reactive language compiler by ZyoraLabs.",
   "author": "ZyoraLabs",
   "license": "Apache-2.0",
